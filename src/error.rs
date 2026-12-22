@@ -126,12 +126,24 @@ fn first_line(s: &str) -> &str {
 }
 
 /// The text printed on stderr for a human.
-pub fn human(err: &anyhow::Error) -> String {
+pub fn human(err: &anyhow::Error, suggest_profiles_rev: bool) -> String {
     match kind_of(err) {
-        Some(kind) => match kind.extra() {
-            Some(extra) => format!("{}\n{}", kind, extra.trim_end()),
-            None => kind.to_string(),
-        },
+        Some(kind) => {
+            let message = match kind.extra() {
+                Some(extra) => format!("{}\n{}", kind, extra.trim_end()),
+                None => kind.to_string(),
+            };
+            if suggest_profiles_rev
+                && matches!(kind, Kind::ConfigMissing { source, .. } if source == "HEAD:.git-workset.toml")
+            {
+                format!(
+                    "{}\nHint: use `profiles --rev <ref>` to read the config from another commit.",
+                    message
+                )
+            } else {
+                message
+            }
+        }
         None => format!("{:#}", err),
     }
 }

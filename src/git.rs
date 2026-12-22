@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{SubmoduleSharing, Workset};
 use crate::error::Kind;
@@ -1119,11 +1121,496 @@ fn share_submodule(
 pub fn configure_lfs(worktree_path: &Path, workset: &Workset) -> Result<()> {
     configure_lfs_filters(worktree_path, workset)?;
 
-    // Pull LFS content matching the filters
-    if !workset.include_lfs.is_empty() || !workset.exclude_lfs.is_empty() {
+    if !workset.include_lfs.is_empty() {
+        hydrate_lfs_in_worktree(worktree_path, workset)?;
+    } else if !workset.exclude_lfs.is_empty() {
+        // Preserve the legacy exclude-only behaviour: without an include list,
+        // git-lfs decides what to fetch from the checkout.
         run_git(&["lfs", "pull"], worktree_path)?;
     }
 
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LfsPointerFile {
+    path: PathBuf,
+    relative: String,
+    oid: String,
+}
+
+/// Hydrate only matching pointer files already present in this worktree. This
+/// deliberately does not ask git-lfs to enumerate the commit tree: that can
+/// force blobless clones to fetch every excluded promisor blob.
+fn hydrate_lfs_in_worktree(worktree_path: &Path, workset: &Workset) -> Result<()> {
+    let pointers = find_lfs_pointers(worktree_path, workset)?;
+    if pointers.is_empty() {
+        return Ok(());
+    }
+
+    let common_dir = common_git_dir(worktree_path)?;
+    let mut hydrated = Vec::new();
+    let mut uncached = Vec::new();
+
+    for pointer in &pointers {
+        let object = lfs_object_path(&common_dir, &pointer.oid);
+        if object.is_file() {
+            replace_with_cached_object(&object, &pointer.path).with_context(|| {
+                format!(
+                    "Failed to hydrate {} from the shared LFS cache",
+                    pointer.relative
+                )
+            })?;
+            hydrated.push(pointer.path.clone());
+        } else {
+            uncached.push(pointer);
+        }
+    }
+
+    for pointer in uncached {
+        if smudge_lfs_pointer(worktree_path, pointer).unwrap_or(false) {
+            hydrated.push(pointer.path.clone());
+        }
+    }
+
+    refresh_index_paths(worktree_path, &hydrated)?;
+
+    let mut remaining = Vec::new();
+    for pointer in &pointers {
+        if read_lfs_pointer_oid(&pointer.path)?.is_some() {
+            remaining.push(pointer.relative.as_str());
+        }
+    }
+    if !remaining.is_empty() {
+        let shown = remaining
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = remaining.len().saturating_sub(5);
+        let suffix = if more == 0 {
+            String::new()
+        } else {
+            format!(", and {} more", more)
+        };
+        bail!(
+            "failed to hydrate {} LFS pointer file(s); still pointers: {}{}",
+            remaining.len(),
+            shown,
+            suffix
+        );
+    }
+
+    Ok(())
+}
+
+fn common_git_dir(worktree_path: &Path) -> Result<PathBuf> {
+    let dir = PathBuf::from(run_git_output(
+        &["rev-parse", "--git-common-dir"],
+        worktree_path,
+    )?);
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        worktree_path.join(dir)
+    };
+    Ok(abs_path(&dir))
+}
+
+fn lfs_object_path(common_dir: &Path, oid: &str) -> PathBuf {
+    common_dir
+        .join("lfs")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid)
+}
+
+fn find_lfs_pointers(worktree_path: &Path, workset: &Workset) -> Result<Vec<LfsPointerFile>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        workset: &Workset,
+        found: &mut Vec<LfsPointerFile>,
+    ) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)
+            .with_context(|| format!("Failed to read {}", dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                // A checked-out submodule has its own .git file or directory.
+                if !path.join(".git").exists() {
+                    walk(root, &path, workset, found)?;
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let relative_path = path
+                .strip_prefix(root)
+                .with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
+            let relative = relative_path
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !workset
+                .include_lfs
+                .iter()
+                .any(|pattern| lfs_path_matches(&relative, pattern))
+                || workset
+                    .exclude_lfs
+                    .iter()
+                    .any(|pattern| lfs_path_matches(&relative, pattern))
+            {
+                continue;
+            }
+            if let Some(oid) = read_lfs_pointer_oid(&path)? {
+                found.push(LfsPointerFile {
+                    path,
+                    relative,
+                    oid,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    let root = show_toplevel(worktree_path)?;
+    let mut found = Vec::new();
+    walk(&root, &root, workset, &mut found)?;
+    Ok(found)
+}
+
+fn read_lfs_pointer_oid(path: &Path) -> Result<Option<String>> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(1025).read_to_end(&mut bytes)?;
+    Ok(lfs_pointer_oid(&bytes))
+}
+
+fn lfs_pointer_oid(bytes: &[u8]) -> Option<String> {
+    const MAX_POINTER_SIZE: usize = 1024;
+    const VERSION: &str = "version https://git-lfs.github.com/spec/v1";
+    if bytes.len() > MAX_POINTER_SIZE {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines().map(|line| line.trim_end_matches('\r'));
+    if lines.next()? != VERSION {
+        return None;
+    }
+
+    let mut oid = None;
+    let mut size = false;
+    for line in lines {
+        if let Some(value) = line.strip_prefix("oid sha256:") {
+            if oid.is_some()
+                || value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            oid = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("size ") {
+            if size || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            size = true;
+        } else if !line.is_empty() && !line.starts_with("ext-") {
+            return None;
+        }
+    }
+    if !size {
+        return None;
+    }
+    oid
+}
+
+fn normalise_lfs_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    let directory_only = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let mut normalised = trimmed
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim_start_matches("./")
+        .to_string();
+    if directory_only && !normalised.is_empty() && !normalised.ends_with("/**") {
+        normalised.push_str("/**");
+    }
+    normalised
+}
+
+fn lfs_path_matches(path: &str, pattern: &str) -> bool {
+    let pattern = normalise_lfs_pattern(pattern);
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern.contains('/') {
+        glob_matches(&pattern, path)
+    } else {
+        path.split('/').any(|part| glob_matches(&pattern, part))
+    }
+}
+
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn matches(
+        p: &[char],
+        s: &[char],
+        pi: usize,
+        si: usize,
+        memo: &mut [Vec<Option<bool>>],
+    ) -> bool {
+        if let Some(result) = memo[pi][si] {
+            return result;
+        }
+        let result = if pi == p.len() {
+            si == s.len()
+        } else if p[pi] == '*' {
+            let double = p.get(pi + 1) == Some(&'*');
+            let after = if double {
+                let mut next = pi + 2;
+                while p.get(next) == Some(&'*') {
+                    next += 1;
+                }
+                next
+            } else {
+                pi + 1
+            };
+            if double && p.get(after) == Some(&'/') {
+                matches(p, s, after + 1, si, memo)
+                    || (si..s.len()).any(|i| s[i] == '/' && matches(p, s, after + 1, i + 1, memo))
+            } else {
+                (si..=s.len())
+                    .any(|i| (double || !s[si..i].contains(&'/')) && matches(p, s, after, i, memo))
+            }
+        } else if p[pi] == '?' {
+            si < s.len() && s[si] != '/' && matches(p, s, pi + 1, si + 1, memo)
+        } else if p[pi] == '[' {
+            match_char_class(p, pi, s.get(si).copied()).is_some_and(|(matched, next)| {
+                matched && s[si] != '/' && matches(p, s, next, si + 1, memo)
+            })
+        } else {
+            si < s.len() && p[pi] == s[si] && matches(p, s, pi + 1, si + 1, memo)
+        };
+        memo[pi][si] = Some(result);
+        result
+    }
+
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = path.chars().collect();
+    let mut memo = vec![vec![None; s.len() + 1]; p.len() + 1];
+    matches(&p, &s, 0, 0, &mut memo)
+}
+
+fn match_char_class(pattern: &[char], start: usize, value: Option<char>) -> Option<(bool, usize)> {
+    let value = value?;
+    let end = pattern[start + 1..].iter().position(|c| *c == ']')? + start + 1;
+    let mut i = start + 1;
+    let negate = pattern.get(i).is_some_and(|c| *c == '!' || *c == '^');
+    if negate {
+        i += 1;
+    }
+    let mut found = false;
+    while i < end {
+        if i + 2 < end && pattern[i + 1] == '-' {
+            found |= pattern[i] <= value && value <= pattern[i + 2];
+            i += 3;
+        } else {
+            found |= pattern[i] == value;
+            i += 1;
+        }
+    }
+    Some((found != negate, end + 1))
+}
+
+static LFS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn replace_with_cached_object(source: &Path, destination: &Path) -> Result<()> {
+    let permissions = std::fs::metadata(destination)?.permissions();
+    let parent = destination
+        .parent()
+        .context("LFS pointer has no parent directory")?;
+    let temp = create_lfs_temp_path(parent)?;
+    let result = (|| -> Result<()> {
+        let mut input = std::fs::File::open(source)?;
+        let mut output = std::fs::OpenOptions::new().write(true).open(&temp)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.flush()?;
+        output.sync_all()?;
+        drop(output);
+        std::fs::set_permissions(&temp, permissions)?;
+        replace_file(&temp, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn create_lfs_temp_path(parent: &Path) -> Result<PathBuf> {
+    loop {
+        let sequence = LFS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".git-workset-lfs-{}-{}",
+            std::process::id(),
+            sequence
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to create {}", path.display()))
+            }
+        }
+    }
+}
+
+fn replace_file(temp: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if destination.exists() {
+        let parent = destination
+            .parent()
+            .context("LFS destination has no parent directory")?;
+        let sequence = LFS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let backup = parent.join(format!(
+            ".git-workset-lfs-backup-{}-{}",
+            std::process::id(),
+            sequence
+        ));
+        std::fs::rename(destination, &backup)?;
+        if let Err(error) = std::fs::rename(temp, destination) {
+            let _ = std::fs::rename(&backup, destination);
+            return Err(error)
+                .with_context(|| format!("Failed to replace {}", destination.display()));
+        }
+        let mut permissions = std::fs::metadata(&backup)?.permissions();
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(&backup, permissions);
+        let _ = std::fs::remove_file(backup);
+        return Ok(());
+    }
+    std::fs::rename(temp, destination)
+        .with_context(|| format!("Failed to replace {}", destination.display()))
+}
+
+fn smudge_lfs_pointer(worktree_path: &Path, pointer: &LfsPointerFile) -> Result<bool> {
+    use std::process::Stdio;
+
+    let pointer_content = std::fs::read(&pointer.path)?;
+    let permissions = std::fs::metadata(&pointer.path)?.permissions();
+    let parent = pointer
+        .path
+        .parent()
+        .context("LFS pointer has no parent directory")?;
+    let temp = create_lfs_temp_path(parent)?;
+    let output_file = std::fs::OpenOptions::new().write(true).open(&temp)?;
+    let mut child = match Command::new("git")
+        .args(["lfs", "smudge"])
+        .arg(&pointer.relative)
+        .env_remove("GIT_LFS_SKIP_SMUDGE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(worktree_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(output_file))
+        .stderr(stdout_to_stderr())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+            return Ok(false);
+        }
+    };
+    if child
+        .stdin
+        .take()
+        .context("git lfs smudge has no stdin")?
+        .write_all(&pointer_content)
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&temp);
+        return Ok(false);
+    }
+    let status = child.wait()?;
+    if !status.success() || read_lfs_pointer_oid(&temp)?.is_some() {
+        let _ = std::fs::remove_file(&temp);
+        return Ok(false);
+    }
+    let result = (|| -> Result<()> {
+        std::fs::set_permissions(&temp, permissions)?;
+        replace_file(&temp, &pointer.path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result?;
+    Ok(true)
+}
+
+fn refresh_index_paths(worktree_path: &Path, paths: &[PathBuf]) -> Result<()> {
+    let root = show_toplevel(worktree_path)?;
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for path in paths {
+        let relative = path
+            .strip_prefix(&root)
+            .with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
+        let length = relative.as_os_str().len();
+        if !batch.is_empty() && (batch.len() >= 64 || bytes + length > 8192) {
+            refresh_index_batch(worktree_path, &batch)?;
+            batch.clear();
+            bytes = 0;
+        }
+        batch.push(relative.to_path_buf());
+        bytes += length;
+    }
+    if !batch.is_empty() {
+        refresh_index_batch(worktree_path, &batch)?;
+    }
+    Ok(())
+}
+
+fn refresh_index_batch(worktree_path: &Path, paths: &[PathBuf]) -> Result<()> {
+    let mut command = Command::new("git");
+    command
+        .args(["update-index", "--refresh", "--"])
+        .args(paths)
+        .current_dir(worktree_path)
+        .stdout(stdout_to_stderr());
+    let status = command
+        .status()
+        .context("Failed to refresh the git index after LFS hydration")?;
+    // For LFS paths the working file is expected to differ from the indexed
+    // pointer. Git reports those paths as "needs update" (exit 1) here; the LFS
+    // clean filter validates them when status is next requested. Other errors
+    // still fail this operation.
+    if status.code().is_some_and(|code| code > 1) || status.code().is_none() {
+        bail!("git update-index --refresh failed after LFS hydration");
+    }
     Ok(())
 }
 
@@ -1281,7 +1768,7 @@ pub fn remove_worktree(main_repo: &Path, path: &Path, force: bool) -> Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::{in_cone_fallback, sparse_without_check_rules};
+    use super::{in_cone_fallback, lfs_path_matches, lfs_pointer_oid, sparse_without_check_rules};
 
     /// On git < 2.42 a no-cone profile cannot be decided, and says so
     /// instead of guessing `in_cone`.
@@ -1319,5 +1806,87 @@ mod tests {
         ] {
             assert_eq!(in_cone_fallback(path, &dirs), expected, "{}", path);
         }
+    }
+
+    #[test]
+    fn lfs_globs_match_git_lfs_paths() {
+        for (path, pattern, expected) in [
+            (
+                "server/gradle/wrapper/gradle-wrapper.jar",
+                "server/gradle/wrapper/gradle-wrapper.jar",
+                true,
+            ),
+            (
+                "server/libs/manually-managed/a.jar",
+                "server/libs/manually-managed/*",
+                true,
+            ),
+            (
+                "server/libs/manually-managed/nested/a.jar",
+                "server/libs/manually-managed/*",
+                false,
+            ),
+            (
+                "server/config/bot_configs/one/two.json",
+                "server/config/bot_configs/**",
+                true,
+            ),
+            (
+                "server/config/bot_configs/one/two.json",
+                "server/config/bot_configs/",
+                true,
+            ),
+            ("bin/tool", "/bin/**/", true),
+            ("server/config/bot.json", "server/config/**/bot.json", true),
+            ("client/a.json", "*.json", true),
+            ("client/nested/a.json", "*.json", true),
+            ("client/nested/a.json", "./client/nested/*.json", true),
+            ("assets/file7.png", "file[0-9].png", true),
+            ("assets/filex.png", "file[!x].png", false),
+            ("server/a.json", "client/*.json", false),
+        ] {
+            assert_eq!(
+                lfs_path_matches(path, pattern),
+                expected,
+                "{path} vs {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn lfs_pointer_parser_requires_a_valid_pointer() {
+        let oid = "d1c93b6617a6bea28ff8b77d025a93be24f3be3c1558d2d91be47b005ed90701";
+        let pointer =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 25\n");
+        assert_eq!(lfs_pointer_oid(pointer.as_bytes()).as_deref(), Some(oid));
+        let extended = format!(
+            "version https://git-lfs.github.com/spec/v1\r\next-sha256 abc\r\noid sha256:{oid}\r\nsize 25\r\n"
+        );
+        assert_eq!(lfs_pointer_oid(extended.as_bytes()).as_deref(), Some(oid));
+        assert!(lfs_pointer_oid(b"ordinary file").is_none());
+        assert!(lfs_pointer_oid(
+            b"version https://git-lfs.github.com/spec/v2\noid sha256:d1c93b6617a6bea28ff8b77d025a93be24f3be3c1558d2d91be47b005ed90701\nsize 25\n"
+        )
+        .is_none());
+        assert!(lfs_pointer_oid(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abcd\nsize 2\n"
+        )
+        .is_none());
+        assert!(lfs_pointer_oid(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:D1C93B6617A6BEA28FF8B77D025A93BE24F3BE3C1558D2D91BE47B005ED90701\nsize 25\n"
+        )
+        .is_none());
+        assert!(lfs_pointer_oid(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:d1c93b6617a6bea28ff8b77d025a93be24f3be3c1558d2d91be47b005ed90701\nsize nope\n"
+        )
+        .is_none());
+        assert!(lfs_pointer_oid(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:d1c93b6617a6bea28ff8b77d025a93be24f3be3c1558d2d91be47b005ed90701\nsize 25\nsize 25\n"
+        )
+        .is_none());
+        assert!(
+            lfs_pointer_oid(b"version https://git-lfs.github.com/spec/v1\nsize 25\n").is_none()
+        );
+        assert!(lfs_pointer_oid(&[b'x'; 1025]).is_none());
     }
 }

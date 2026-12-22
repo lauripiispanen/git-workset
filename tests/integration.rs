@@ -1,20 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// Return the path to the compiled binary.
 fn git_workset_bin() -> PathBuf {
-    // cargo test sets this env var pointing to the deps directory;
-    // the binary lives next to it.
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent of test exe")
-        .parent()
-        .expect("parent of deps dir")
-        .to_path_buf();
-    path.push("git-workset");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_git-workset"))
 }
 
 /// Run the git-workset binary with the given args, inheriting the given cwd.
@@ -151,6 +143,197 @@ exclude = ["assets"]
     run_git_ok(&["commit", "-m", "initial commit"], &repo);
 
     (dir, repo)
+}
+
+const TEST_LFS_PAYLOAD: &[u8] = b"cache-backed LFS payload\n";
+const TEST_LFS_OID: &str = "d1c93b6617a6bea28ff8b77d025a93be24f3be3c1558d2d91be47b005ed90701";
+
+fn lfs_pointer() -> Vec<u8> {
+    format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        TEST_LFS_OID,
+        TEST_LFS_PAYLOAD.len()
+    )
+    .into_bytes()
+}
+
+fn add_lfs_fixture(repo: &Path, with_cache: bool) {
+    run_git_ok(&["lfs", "install", "--local"], repo);
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "assets/*.bin filter=lfs diff=lfs merge=lfs -text\ngraphics_work/*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    for path in [
+        "assets/cached.bin",
+        "assets/executable.bin",
+        "assets/excluded.bin",
+        "graphics_work/excluded.bin",
+    ] {
+        let file = repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, lfs_pointer()).unwrap();
+        #[cfg(unix)]
+        if path == "assets/executable.bin" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    std::fs::write(
+        repo.join(".git-workset.toml"),
+        r#"
+[workset.base]
+include = ["assets"]
+
+[workset.lfs-cache]
+include = ["assets"]
+include_lfs = ["assets/**"]
+exclude_lfs = ["assets/excluded.bin"]
+"#,
+    )
+    .unwrap();
+    run_git_ok(&["add", "-A"], repo);
+    run_git_ok(&["commit", "-m", "add LFS fixtures"], repo);
+
+    if with_cache {
+        write_lfs_cache(&git_common_dir(repo));
+    }
+}
+
+fn git_common_dir(repo: &Path) -> PathBuf {
+    let common = PathBuf::from(stdout(&run_git(&["rev-parse", "--git-common-dir"], repo)).trim());
+    if common.is_absolute() {
+        common
+    } else {
+        repo.join(common)
+    }
+}
+
+fn write_lfs_cache(common: &Path) {
+    let object = common
+        .join("lfs/objects")
+        .join(&TEST_LFS_OID[..2])
+        .join(&TEST_LFS_OID[2..4])
+        .join(TEST_LFS_OID);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(object, TEST_LFS_PAYLOAD).unwrap();
+}
+
+fn start_lfs_server() -> (String, thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = format!("http://{address}/lfs");
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("LFS HTTP request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let (header_end, content_length) = loop {
+                let count = stream.read(&mut buffer).expect("read LFS request");
+                assert_ne!(count, 0, "LFS client closed before sending its request");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + length {
+                        break (header_end, length);
+                    }
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let request_line = headers.lines().next().unwrap();
+            let body = &request[header_end + 4..header_end + 4 + content_length];
+            let response =
+                if request_line.starts_with("POST ") && request_line.contains("/objects/batch ") {
+                    let input: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    let objects = input["objects"].as_array().unwrap();
+                    assert_eq!(objects.len(), 1, "unexpected LFS object batch: {input}");
+                    assert_eq!(objects[0]["oid"], TEST_LFS_OID);
+                    assert_eq!(objects[0]["size"], TEST_LFS_PAYLOAD.len());
+                    serde_json::json!({
+                        "transfer": "basic",
+                        "objects": [{
+                            "oid": TEST_LFS_OID,
+                            "size": TEST_LFS_PAYLOAD.len(),
+                            "actions": {
+                                "download": {
+                                    "href": format!("http://{address}/object/{TEST_LFS_OID}"),
+                                    "header": {}
+                                }
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else if request_line.starts_with("GET ")
+                    && request_line.contains(&format!("/object/{TEST_LFS_OID} "))
+                {
+                    String::from_utf8(TEST_LFS_PAYLOAD.to_vec()).unwrap()
+                } else {
+                    panic!("unexpected LFS request: {request_line}");
+                };
+            let content_type = if response.starts_with('{') {
+                "application/vnd.git-lfs+json"
+            } else {
+                "application/octet-stream"
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .expect("write LFS response");
+        }
+    });
+    (endpoint, handle)
+}
+
+fn assert_lfs_hydrated(worktree: &Path) {
+    assert_eq!(
+        std::fs::read(worktree.join("assets/cached.bin")).unwrap(),
+        TEST_LFS_PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(worktree.join("assets/executable.bin")).unwrap(),
+        TEST_LFS_PAYLOAD
+    );
+    assert_eq!(
+        std::fs::read(worktree.join("assets/excluded.bin")).unwrap(),
+        lfs_pointer(),
+        "exclude_lfs must leave the pointer in place"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(worktree.join("assets/executable.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "hydration should preserve the executable bit"
+        );
+    }
+    let status = run_git(&["status", "--porcelain"], worktree);
+    assert!(
+        status.status.success(),
+        "git status failed: {}",
+        stderr(&status)
+    );
+    assert_eq!(stdout(&status), "", "hydrated files must stay clean");
 }
 
 // ---- Submodule sharing helpers ----
@@ -3432,4 +3615,260 @@ fn git_supports_check_rules() -> bool {
         .map(|n| n.parse().unwrap_or(0))
         .collect();
     (nums[0], nums.get(1).copied().unwrap_or(0)) >= (2, 42)
+}
+
+#[test]
+fn test_profiles_missing_config_suggests_rev_only_for_humans() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("no-config");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git_ok(&["init", "-q"], &repo);
+    run_git_ok(
+        &[
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "holding branch",
+        ],
+        &repo,
+    );
+
+    let human = run_workset(&["profiles"], &repo);
+    assert_eq!(human.status.code(), Some(3));
+    assert!(
+        stderr(&human).contains("--rev <ref>"),
+        "human error should suggest --rev: {}",
+        stderr(&human)
+    );
+
+    let json = run_workset(&["--json", "profiles"], &repo);
+    assert_eq!(json.status.code(), Some(3));
+    let doc = json_doc(&json);
+    assert_eq!(doc["code"], "config_missing");
+    assert!(!doc["message"].as_str().unwrap().contains("--rev"));
+    assert_eq!(stdout(&json).lines().count(), 1);
+
+    let explicit = run_workset(&["profiles", "--rev", "HEAD"], &repo);
+    assert_eq!(explicit.status.code(), Some(3));
+    assert!(!stderr(&explicit).contains("--rev <ref>"));
+}
+
+#[test]
+fn test_lfs_include_hydrates_common_cache_for_carve_switch_sync_and_apply() {
+    let (dir, repo) = create_test_repo();
+    add_lfs_fixture(&repo, true);
+
+    run_git_ok(&["branch", "lfs-carve"], &repo);
+    let carved = dir.path().join("wt-lfs-carve");
+    let output = run_workset(
+        &[
+            "carve",
+            carved.to_str().unwrap(),
+            "lfs-carve",
+            "-w",
+            "lfs-cache",
+        ],
+        &repo,
+    );
+    assert!(output.status.success(), "carve failed: {}", stderr(&output));
+    assert_lfs_hydrated(&carved);
+
+    run_git_ok(&["branch", "lfs-switch-sync-apply"], &repo);
+    let worktree = dir.path().join("wt-lfs-switch-sync-apply");
+    let output = run_workset(
+        &[
+            "carve",
+            worktree.to_str().unwrap(),
+            "lfs-switch-sync-apply",
+            "-w",
+            "base",
+        ],
+        &repo,
+    );
+    assert!(
+        output.status.success(),
+        "base carve failed: {}",
+        stderr(&output)
+    );
+
+    let output = run_workset(&["switch", "lfs-cache"], &worktree);
+    assert!(
+        output.status.success(),
+        "switch failed: {}",
+        stderr(&output)
+    );
+    assert_lfs_hydrated(&worktree);
+
+    std::fs::write(worktree.join("assets/cached.bin"), lfs_pointer()).unwrap();
+    let output = run_workset(&["sync"], &worktree);
+    assert!(output.status.success(), "sync failed: {}", stderr(&output));
+    assert_lfs_hydrated(&worktree);
+
+    std::fs::write(worktree.join("assets/cached.bin"), lfs_pointer()).unwrap();
+    let output = run_workset(&["apply", "lfs-cache", "--lfs", "pull"], &worktree);
+    assert!(
+        output.status.success(),
+        "apply --lfs pull failed: {}",
+        stderr(&output)
+    );
+    assert_lfs_hydrated(&worktree);
+}
+
+#[test]
+fn test_lfs_include_fails_when_pointer_cannot_be_hydrated() {
+    let (dir, repo) = create_test_repo();
+    add_lfs_fixture(&repo, false);
+    run_git_ok(&["branch", "lfs-missing"], &repo);
+
+    let worktree = dir.path().join("wt-lfs-missing");
+    let output = run_workset(
+        &[
+            "carve",
+            worktree.to_str().unwrap(),
+            "lfs-missing",
+            "-w",
+            "lfs-cache",
+        ],
+        &repo,
+    );
+    assert!(
+        !output.status.success(),
+        "carve must fail with uncached pointers"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("2 LFS pointer")
+            && err.contains("assets/cached.bin")
+            && err.contains("assets/executable.bin"),
+        "error should name uncached pointer paths: {err}"
+    );
+    assert_eq!(
+        std::fs::read(worktree.join("assets/cached.bin")).unwrap(),
+        lfs_pointer(),
+        "the failed file must remain a pointer, not report success"
+    );
+
+    let json = run_workset(
+        &["--json", "apply", "lfs-cache", "--lfs", "pull"],
+        &worktree,
+    );
+    assert!(!json.status.success());
+    assert_eq!(json_doc(&json)["schema"], "git-workset/error@1");
+    assert_eq!(stdout(&json).lines().count(), 1);
+}
+
+#[test]
+fn test_lfs_include_smudges_uncached_oid_with_real_git_lfs() {
+    let (dir, repo) = create_test_repo();
+    add_lfs_fixture(&repo, false);
+    let (endpoint, server) = start_lfs_server();
+    run_git_ok(&["config", "lfs.url", &endpoint], &repo);
+    run_git_ok(&["branch", "lfs-smudge"], &repo);
+
+    let worktree = dir.path().join("wt-lfs-smudge");
+    let output = run_workset(
+        &[
+            "carve",
+            worktree.to_str().unwrap(),
+            "lfs-smudge",
+            "-w",
+            "lfs-cache",
+        ],
+        &repo,
+    );
+    assert!(output.status.success(), "carve failed: {}", stderr(&output));
+    server.join().expect("local LFS server failed");
+    assert_lfs_hydrated(&worktree);
+    assert!(
+        git_common_dir(&repo)
+            .join("lfs/objects")
+            .join(&TEST_LFS_OID[..2])
+            .join(&TEST_LFS_OID[2..4])
+            .join(TEST_LFS_OID)
+            .is_file(),
+        "git-lfs smudge should populate the shared LFS cache"
+    );
+}
+
+#[test]
+fn test_lfs_apply_does_not_fetch_excluded_promisor_blobs() {
+    let dir = TempDir::new().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    run_git_ok(&["init", "--initial-branch=main"], &origin);
+    run_git_ok(&["config", "user.email", "test@test.com"], &origin);
+    run_git_ok(&["config", "user.name", "Test"], &origin);
+    run_git_ok(&["lfs", "install", "--local"], &origin);
+    std::fs::write(
+        origin.join(".gitattributes"),
+        "assets/*.bin filter=lfs diff=lfs merge=lfs -text\ngraphics_work/*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(origin.join("assets")).unwrap();
+    std::fs::create_dir_all(origin.join("graphics_work")).unwrap();
+    std::fs::write(origin.join("assets/cached.bin"), lfs_pointer()).unwrap();
+    std::fs::write(
+        origin.join("graphics_work/excluded.bin"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 123456\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join(".git-workset.toml"),
+        "[workset.partial-lfs]\ninclude = [\"assets\"]\ninclude_lfs = [\"assets/**\"]\n",
+    )
+    .unwrap();
+    run_git_ok(&["add", "-A"], &origin);
+    run_git_ok(&["commit", "-m", "partial clone LFS fixtures"], &origin);
+    run_git_ok(&["config", "uploadpack.allowFilter", "true"], &origin);
+
+    let clone = dir.path().join("partial");
+    let output = run_git(
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &format!("file://{}", origin.display()),
+            clone.to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert!(output.status.success(), "clone failed: {}", stderr(&output));
+    run_git_ok(&["remote", "rename", "origin", "promisor"], &clone);
+    run_git_ok(&["lfs", "install", "--local"], &clone);
+    run_git_ok(&["sparse-checkout", "init", "--cone"], &clone);
+    run_git_ok(&["sparse-checkout", "set", "assets"], &clone);
+    run_git_ok(&["checkout", "main"], &clone);
+    run_git_ok(&["cat-file", "-p", "HEAD:.git-workset.toml"], &clone);
+    assert!(
+        missing_blobs(&clone) > 0,
+        "clone should still have promised blobs"
+    );
+    let (endpoint, server) = start_lfs_server();
+    run_git_ok(&["config", "lfs.url", &endpoint], &clone);
+    cut_promisor(&clone);
+
+    let output = run_workset(&["--json", "apply", "partial-lfs", "--lfs", "pull"], &clone);
+    assert!(
+        output.status.success(),
+        "apply --lfs pull should not scan excluded promised blobs: {}",
+        stderr(&output)
+    );
+    server.join().expect("local LFS server failed");
+    assert_eq!(json_doc(&output)["schema"], "git-workset/apply@1");
+    assert_eq!(
+        std::fs::read(clone.join("assets/cached.bin")).unwrap(),
+        TEST_LFS_PAYLOAD
+    );
+    assert!(!clone.join("graphics_work/excluded.bin").exists());
+    assert!(
+        missing_blobs(&clone) > 0,
+        "carve should not fetch excluded promised blobs"
+    );
 }

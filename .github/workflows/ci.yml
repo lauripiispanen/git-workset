@@ -23,6 +23,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify Git LFS
+        run: git lfs version
+
       - name: Cache cargo registry and build
         uses: actions/cache@v4
         with:
@@ -49,11 +52,12 @@ jobs:
         # exercises the fallback paths.
         image: ["ubuntu:22.04", "debian:12"]
     steps:
-      - name: Install git and build tools
+      - name: Install git, git-lfs and build tools
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git curl ca-certificates build-essential
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git git-lfs curl ca-certificates build-essential
           git --version
+          git lfs version
 
       - uses: actions/checkout@v4
 

@@ -278,11 +278,13 @@ fn print_submodule_summary(outcome: &git::SubmoduleOutcome) {
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
+    let suggest_profiles_rev =
+        cli.config.is_none() && matches!(&cli.command, Commands::Profiles { rev: None, .. });
     if let Err(err) = run(cli) {
         if json {
             println!("{}", error::to_json(&err));
         }
-        eprintln!("Error: {}", error::human(&err));
+        eprintln!("Error: {}", error::human(&err, suggest_profiles_rev));
         std::process::exit(error::exit_code(&err));
     }
 }

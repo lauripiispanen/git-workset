@@ -22,11 +22,12 @@ for image in $images; do
     -w /src "$image" sh -ec '
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq >/dev/null
-      apt-get install -y -qq git curl ca-certificates build-essential >/dev/null
+      apt-get install -y -qq git git-lfs curl ca-certificates build-essential >/dev/null
       [ -x /cache/cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs \
         | sh -s -- -y -q --profile minimal --no-modify-path >/dev/null
       export PATH=/cache/cargo/bin:$PATH
       git --version
+      git lfs version
       cargo test -q -- '"$filter"'
     '
 done
